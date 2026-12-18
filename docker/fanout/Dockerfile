@@ -1,12 +1,13 @@
-# Fan-out snapshot image — the Daytona equivalent of the stereOS image.
+# Fan-out race image — the Hyperbolic equivalent of the stereOS image. Built on
+# the rented machine by scripts/fanout/hyperbolic_backend.py; one container per arm.
 #
 # Contains: the repo, its Python deps, PyBoy (headless), and the tapes capture
 # sidecar. Deliberately does NOT contain the ROM (not ours to redistribute) or
 # any credential (a rotated key must not require a rebuild). Both arrive at
-# sandbox launch — the ROM by upload, secrets by env injection.
+# container launch — the ROM by read-only mount, secrets by env file.
 #
-# Pinned digest-style tag, never `latest`: Daytona rejects mutable tags, and a
-# race is only comparable if every arm ran the same image.
+# Pinned tag, never `latest`: a race is only comparable if every arm ran the same
+# image.
 FROM --platform=linux/amd64 python:3.11-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
@@ -41,10 +42,10 @@ COPY . /workspace
 RUN uv sync --frozen
 
 # Fail the build, not the race, if the emulator can't import. Without this a
-# broken image is only discovered N sandboxes into a fan-out.
+# broken image is only discovered N arms into a fan-out.
 RUN python -c "from pyboy import PyBoy; print('PyBoy OK')"
 
-# Capture sidecar: the tapes binary, which every sandbox runs as a local proxy
+# Capture sidecar: the tapes binary, which every container runs as a local proxy
 # writing to the ONE central Postgres named at launch. Version and checksum are
 # pinned so an arm captured under a different build can't be mistaken for a peer.
 ARG TAPES_VERSION=v0.37.0
@@ -55,7 +56,7 @@ RUN curl -fsSL -o /usr/local/bin/tapes \
     && chmod +x /usr/local/bin/tapes \
     && tapes --help >/dev/null
 
-# Marks images built by this pipeline so a stray sandbox is traceable to it.
+# Marks images built by this pipeline so a stray container is traceable to it.
 LABEL org.opencontainers.image.source="https://github.com/papercomputeco/pokemon-kafka" \
       com.papercompute.role="fanout-race-arm"
 
