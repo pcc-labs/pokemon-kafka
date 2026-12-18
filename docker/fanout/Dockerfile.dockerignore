@@ -1,4 +1,4 @@
-# Build context filter for the fan-out snapshot.
+# Build context filter for the fan-out race image.
 #
 # Named `Dockerfile.dockerignore`, not `.dockerignore`: Docker only reads
 # `.dockerignore` from the build context root, and this build's context is the

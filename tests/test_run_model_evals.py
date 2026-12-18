@@ -435,14 +435,22 @@ def test_main_refuses_when_gpu_locked(tmp_path, monkeypatch):
 
 
 def test_gpu_lock_ignored_for_remote_host(tmp_path, monkeypatch):
-    """A Daytona/cloud OLLAMA_HOST_URL never touches the local card, so the
+    """A cloud OLLAMA_HOST_URL never touches the local card, so the
     relay's GPU lock must not block it."""
     import run_model_evals as rme
 
     lock = tmp_path / "GPU_BUSY"
     lock.write_text("relay run r9")
     monkeypatch.setattr(rme, "GPU_LOCK", lock)
-    monkeypatch.setattr(rme, "OLLAMA_URL", "https://11434-abc.daytonaproxy.example")
+    monkeypatch.setattr(rme, "OLLAMA_URL", "https://ollama.example")
+    rme.check_gpu_free()  # must not raise
+
+    # The Hyperbolic host is remote too, although its tunnel is on loopback.
+    from fanout import ollama_host
+
+    monkeypatch.setattr(ollama_host, "STATE_FILE", tmp_path / "host.json")
+    ollama_host.save_state("r_1", "http://127.0.0.1:11435", 1)
+    monkeypatch.setattr(rme, "OLLAMA_URL", "http://127.0.0.1:11435")
     rme.check_gpu_free()  # must not raise
 
     # The local card is still protected.
@@ -454,7 +462,7 @@ def test_gpu_lock_ignored_for_remote_host(tmp_path, monkeypatch):
 
 
 def test_models_arg_resolves_roster_aliases(monkeypatch, tmp_path):
-    """The same alias must work locally and on the Daytona host: aliases map
+    """The same alias must work locally and on the Hyperbolic host: aliases map
     to their ollama tags, raw tags pass through verbatim."""
     import run_model_evals as rme
 
@@ -488,10 +496,10 @@ def test_models_arg_resolves_roster_aliases(monkeypatch, tmp_path):
         pass
     # Resolution happens before asking; with zero cases nothing is asked, so
     # assert on the resolver directly instead.
-    from local_models import BY_ALIAS, DAYTONA_BY_ALIAS
+    from local_models import BY_ALIAS, HYPERBOLIC_BY_ALIAS
 
     def resolve(m):
-        spec = BY_ALIAS.get(m) or DAYTONA_BY_ALIAS.get(m)
+        spec = BY_ALIAS.get(m) or HYPERBOLIC_BY_ALIAS.get(m)
         return spec.tag if spec else m
 
     assert resolve("gpt-oss-120b") == "gpt-oss:120b"

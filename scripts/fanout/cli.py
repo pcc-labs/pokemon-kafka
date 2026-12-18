@@ -3,18 +3,17 @@
 
 Takes a work list (a healer variant grid by default), runs every arm through a
 backend, and prints one JSON summary. Local is the default backend, so this is
-useful with no cloud account at all; `--backend daytona` fans the same work
-list out across one sandbox per arm.
+useful with no cloud account at all; `--backend hyperbolic` rents one GPU
+machine and runs the same work list there, one container per arm.
 
     # serial, on this machine (default)
     uv run scripts/fanout/cli.py --rom rom/red.gb --variants 3
 
-    # one sandbox per arm
-    uv run scripts/fanout/cli.py --rom rom/red.gb --variants 3 \
-        --backend daytona --snapshot pokemon-fanout-abc1234
+    # one container per arm, on a rented machine (costs money)
+    uv run scripts/fanout/cli.py --rom rom/red.gb --variants 8 --backend hyperbolic
 
-Teardown is guaranteed for the daytona backend, including on Ctrl-C: the
-KeyboardInterrupt path still runs the sweep before exiting non-zero.
+The hyperbolic backend terminates its machine on every exit path, including
+Ctrl-C, and says so loudly if it could not.
 """
 
 from __future__ import annotations
@@ -36,6 +35,8 @@ from evolve import DEFAULT_PARAMS, score  # noqa: E402
 from healer import RULES, sample_variants  # noqa: E402
 
 from fanout import get_backend  # noqa: E402
+from fanout.hyperbolic_backend import DEFAULT_GPU  # noqa: E402
+from fanout.machine import HbError  # noqa: E402
 
 
 def build_work_list(n: int, rule_name: str, seed: int) -> list[dict]:
@@ -71,8 +72,8 @@ def summarize(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fan out a parameter race across a backend")
-    parser.add_argument("--rom", required=True, help="Path to the ROM (uploaded per sandbox, never baked)")
-    parser.add_argument("--backend", choices=["local", "daytona"], default="local", help="Default: local")
+    parser.add_argument("--rom", required=True, help="Path to the ROM (uploaded at launch, never baked into the image)")
+    parser.add_argument("--backend", choices=["local", "hyperbolic"], default="local", help="Default: local")
     parser.add_argument("--variants", type=int, default=3, help="Number of arms to race")
     parser.add_argument("--turns", type=int, default=500, help="Max turns per arm")
     parser.add_argument("--rule", default="navigation-thrash", help="Which healer rule's knobs to resample")
@@ -84,9 +85,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Agent decision tier. low (default) makes zero LLM calls; medium/high emit "
         "traffic through the capture sidecar and cost money.",
     )
-    parser.add_argument("--snapshot", help="Daytona snapshot name (required for --backend daytona)")
+    parser.add_argument("--gpu", default=DEFAULT_GPU, help="Hyperbolic GPU model; see `hb compute discover`")
+    parser.add_argument("--region", default="", help="Hyperbolic region (default: cheapest available)")
+    parser.add_argument("--ttl", type=int, default=60, help="Minutes before a watchdog terminates the machine")
     parser.add_argument("--cohort", help="Tag grouping this fan-out in the capture store (default: auto)")
-    parser.add_argument("--concurrency", type=int, default=5, help="Max sandboxes in flight")
+    parser.add_argument("--concurrency", type=int, default=8, help="Max arms in flight on the machine")
     parser.add_argument("--output-json", help="Write the summary JSON here as well as stdout")
     args = parser.parse_args(argv)
 
@@ -99,11 +102,15 @@ def main(argv: list[str] | None = None) -> int:
     candidates = build_work_list(args.variants, args.rule, args.seed)
 
     kwargs = {}
-    if args.backend == "daytona":
-        if not args.snapshot:
-            print("[fanout] --backend daytona requires --snapshot", file=sys.stderr)
-            return 2
-        kwargs = {"snapshot": args.snapshot, "cohort": cohort, "concurrency": args.concurrency}
+    if args.backend == "hyperbolic":
+        kwargs = {
+            "cohort": cohort,
+            "gpu": args.gpu,
+            "region": args.region,
+            "ttl_minutes": args.ttl,
+            "concurrency": args.concurrency,
+        }
+        print(f"[fanout] renting a {args.gpu} machine, billed until it is terminated", file=sys.stderr)
     backend = get_backend(args.backend, **kwargs)
 
     print(
@@ -120,10 +127,13 @@ def main(argv: list[str] | None = None) -> int:
             str(rom.resolve()), args.turns, candidates, load_state=None, strategy=args.strategy
         )
     except KeyboardInterrupt:
-        # The backend's own finally-block has already swept its sandboxes by
-        # the time this is reached; say so plainly rather than exiting silent.
-        print("\n[fanout] interrupted — sandboxes torn down", file=sys.stderr)
+        # The backend's own finally-block has already terminated its machine,
+        # or printed a warning naming the one it could not.
+        print("\n[fanout] interrupted", file=sys.stderr)
         return 130
+    except HbError as exc:
+        print(f"[fanout] hyperbolic: {exc}", file=sys.stderr)
+        return 1
 
     elapsed = time.time() - start
     results = [

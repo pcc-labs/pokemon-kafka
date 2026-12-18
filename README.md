@@ -305,34 +305,34 @@ A parameter race is N independent short runs, and `run_race` executes them seria
 # default: serial, on this machine, no account needed
 uv run scripts/fanout/cli.py --rom rom/pokemon_red.gb --variants 3
 
-# opt-in: one Daytona sandbox per arm
-uv sync --group fanout
-bash scripts/fanout/build_snapshot.sh --push
-uv run scripts/fanout/cli.py --rom rom/pokemon_red.gb --variants 3 \
-  --backend daytona --snapshot pokemon-fanout-<sha>
+# opt-in: one rented Hyperbolic machine, one container per arm (costs money)
+curl -fsSL https://cli.hyperbolic.ai | sh && hb account key set
+uv run scripts/fanout/cli.py --rom rom/pokemon_red.gb --variants 8 --backend hyperbolic
 ```
 
-The snapshot is the Daytona equivalent of the stereOS image: repo, deps, headless PyBoy, and the `tapes` capture sidecar. It contains **no ROM and no credentials** — the ROM is uploaded per sandbox (it is not ours to redistribute) and the DSN, capture URL, and API keys are injected at launch, so a rotated key never forces a rebuild. `build_snapshot.sh` fails the build if a ROM is found in the image.
+Hyperbolic rents whole GPU machines and an arm is one CPU-bound process, so the backend rents **one** machine and races every arm in its own container there, `--concurrency` at a time. The default is `--gpu rtx-6000-pro`, the cheapest one-GPU machine listed when this was written ($2.19/hour on 2026-12-17); `hb compute discover --count 1 --type vm` shows today's prices and regions.
 
-The heuristic tier (`--strategy low`, the default) makes zero LLM calls, so racing costs only sandbox-seconds — an 8-arm 1000-turn race measured 57s wall, ~2¢. At `--strategy medium|high` each arm proves its capture path with one real per-arm heartbeat call routed through the central proxy (`agent.py` has no in-process LLM client yet — `should_call_llm` has no caller — so the heartbeat is what lands in the store until that path exists). Those runs cost money, which the runner warns about before starting. GPU sandboxes exist too (an H100 80GB via the `daytona-gpu` snapshot); the race arms don't need one, but the [bench host](#daytona-gpu-bench-host) does.
+The race image is built on the machine from `docker/fanout/Dockerfile`: repo, deps, headless PyBoy, and the `tapes` capture sidecar. It contains **no ROM and no credentials** — the ROM is uploaded and mounted read-only (it is not ours to redistribute), and the DSN, capture URL, and API keys are injected per container. The upload is the git-visible file set, and it is refused if a ROM or secret is in it.
 
-Two operational notes, both measured: org accounts default to a **5-sandbox concurrency ceiling** (wider races run in waves; `--concurrency 5` matches it), and when the `daytona` CLI is absent, `build_snapshot.sh` builds server-side through the SDK from a git-clean staged context instead.
+The heuristic tier (`--strategy low`, the default) makes zero LLM calls, so racing costs only machine time. At `--strategy medium|high` each arm proves its capture path with one real per-arm heartbeat call routed through the central proxy (`agent.py` has no in-process LLM client yet — `should_call_llm` has no caller — so the heartbeat is what lands in the store until that path exists).
 
-Teardown has three layers because a leaked sandbox bills silently: every arm deletes in a `finally`, the batch sweeps stragglers on interrupt, and `ephemeral=True` plus `ttl_minutes` let the server reap on its own if the driver is killed outright.
+A leaked machine bills silently, so teardown has three layers: the backend terminates in a `finally` (including on Ctrl-C) and confirms it, a rent request with an unknown outcome is reconciled by its unique label, and a watchdog terminates the machine at `--ttl` if the driver is killed outright. **The watchdog runs on your computer, because Hyperbolic has no server-side expiry: it does not survive a reboot and fires late after sleep.** When in doubt, run `hb compute ls`.
 
-`bash scripts/fanout/prove.sh --rom <rom> --snapshot <name>` runs a bounded 3-arm proof and checks that fitness came back for every arm, that all three heartbeats landed in the central tapes store as one queryable cohort, that zero sandboxes survive, and what a 20-arm race would cost from measured usage. Capture prerequisites, all defaulted from the machine's own setup: the DSN comes from `~/.tapes/config.toml`, and the capture URL derives from an active Tailscale funnel fronting a `tapes serve proxy --provider anthropic` on `:8093` (Postgres itself never leaves loopback).
+If you have several SSH keys saved with Hyperbolic, set `HYPERBOLIC_SSH_KEY_ID` (from `hb ssh-key ls`), and `HYPERBOLIC_SSH_IDENTITY` to the matching private key file if `ssh` would not pick it by default.
 
-### Daytona GPU bench host
+`bash scripts/fanout/prove.sh --rom <rom>` runs a bounded 3-arm proof and checks that fitness came back for every arm, that all three heartbeats landed in the central tapes store as one queryable cohort, that no machine survives, and what a 20-arm race would cost. Capture prerequisites, all defaulted from the machine's own setup: the DSN comes from `~/.tapes/config.toml`, and the capture URL derives from an active Tailscale funnel fronting a `tapes serve proxy --provider anthropic` on `:8093` (Postgres itself never leaves loopback).
+
+### Hyperbolic GPU bench host
 
 `scripts/fanout/ollama_host.py` is the cloud arm of the model bench — a fourth `OLLAMA_HOST_URL` alongside pi, claude, and local/cloud ollama, with nothing downstream changing:
 
 ```bash
-uv run --group fanout scripts/fanout/ollama_host.py up --models gpt-oss-120b   # H100 80GB, prints URL
+uv run scripts/fanout/ollama_host.py up --models gpt-oss-120b --ttl 120   # prints the URL
 OLLAMA_HOST_URL=<url> uv run python scripts/run_model_evals.py --models gpt-oss-120b
-uv run --group fanout scripts/fanout/ollama_host.py down                       # or the TTL reaps it
+uv run scripts/fanout/ollama_host.py down                                 # it bills until this
 ```
 
-Models are roster aliases: everything in `local_models.py` `ROSTER`, plus the H100-only `DAYTONA_ROSTER` tier for what the local 32 GB card can't hold (currently `gpt-oss-120b`, 65 GB — benched at ~70 tok/s across the full case suite). Measured session shape: sandbox in ~1s, ollama install ~6s, the pull dominates (~11 min for 65 GB at ~100 MB/s), evals in minutes. A persistent weights volume exists (`--volume fanout-ollama-models`) but is **off by default** on measured evidence — the FUSE mount reads 75–78 MB/s regardless of parallelism, slower than re-pulling — so it only earns its keep when the registry is down or rate-limiting. The preview URL is public while the host is up; the TTL bounds the exposure.
+Models are roster aliases: everything in `local_models.py` `ROSTER`, plus the cloud-only `HYPERBOLIC_ROSTER` tier for what the local 32 GB card can't hold (currently `gpt-oss-120b`, 65 GB). The default GPU is an H100, which the existing cloud benchmark rows were measured on; `--gpu` picks another. The URL is the local end of an SSH tunnel (`http://127.0.0.1:11435`), so Ollama is never exposed to the internet and a local Ollama can keep running. The same watchdog TTL applies.
 
 ### The model crew (heist casting, by benchmark)
 
